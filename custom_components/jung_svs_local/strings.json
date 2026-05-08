@@ -1,0 +1,30 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "JUNG SV Server Local",
+        "description": "Connect to the local Smart Visu Server API.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "use_ssl": "Use HTTPS",
+          "username": "Username",
+          "password": "Password",
+          "venetian_calibration_match": "Venetian calibration name filter",
+          "venetian_closed_svs_position": "Calibrated venetian closed threshold",
+          "venetian_ready_svs_position": "Calibrated venetian ready position",
+          "venetian_ready_delay": "Calibrated venetian ready delay",
+          "venetian_normalize_delay": "Calibrated venetian normalize delay"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the SV Server.",
+      "invalid_auth": "The SV Server rejected the credentials.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This SV Server is already configured."
+    }
+  }
+}

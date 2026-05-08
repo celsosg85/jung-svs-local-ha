@@ -7,6 +7,7 @@ from aiohttp import CookieJar
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import JungSvsClient
@@ -27,6 +28,7 @@ from .const import (
     DEFAULT_VENETIAN_READY_SVS_POSITION,
     DOMAIN,
     PLATFORMS,
+    SV_SERVER_DEVICE_ID,
 )
 from .coordinator import JungSvsCoordinator
 
@@ -36,14 +38,28 @@ JungSvsConfigEntry = ConfigEntry
 async def async_setup_entry(hass: HomeAssistant, entry: JungSvsConfigEntry) -> bool:
     """Set up JUNG SV Server Local from a config entry."""
     data = entry.data
+    host = data[CONF_HOST]
+    port = data.get(CONF_PORT, DEFAULT_PORT)
+    use_ssl = data.get(CONF_USE_SSL, False)
+
+    device_registry = dr.async_get(hass)
+    device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, SV_SERVER_DEVICE_ID)},
+        manufacturer="JUNG",
+        model="Smart Visu Server",
+        name=f"JUNG SV Server {host}",
+        configuration_url=f"{'https' if use_ssl else 'http'}://{host}:{port}",
+    )
+
     session = async_create_clientsession(hass, cookie_jar=CookieJar(unsafe=True))
     client = JungSvsClient(
         session,
-        data[CONF_HOST],
+        host,
         data.get(CONF_USERNAME, ""),
         data.get(CONF_PASSWORD, ""),
-        port=data.get(CONF_PORT, DEFAULT_PORT),
-        use_ssl=data.get(CONF_USE_SSL, False),
+        port=port,
+        use_ssl=use_ssl,
         venetian_calibration_match=data.get(
             CONF_VENETIAN_CALIBRATION_MATCH,
             DEFAULT_VENETIAN_CALIBRATION_MATCH,

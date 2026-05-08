@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "jung_svs_local"
+SV_SERVER_DEVICE_ID = "sv_server"
 
 CONF_HOST = "host"
 CONF_PORT = "port"

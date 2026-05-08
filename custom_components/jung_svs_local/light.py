@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, SV_SERVER_DEVICE_ID
 from .coordinator import JungSvsCoordinator
 from .models import SvsFunction
 
@@ -65,7 +65,7 @@ class JungSvsLight(CoordinatorEntity[JungSvsCoordinator], LightEntity):
             "name": self.name,
             "manufacturer": "JUNG",
             "model": "Smart Visu Server function",
-            "via_device": (DOMAIN, "sv_server"),
+            "via_device": (DOMAIN, SV_SERVER_DEVICE_ID),
         }
 
     @property

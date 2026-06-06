@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -95,11 +94,9 @@ class JungSvsLight(CoordinatorEntity[JungSvsCoordinator], LightEntity):
         await self.coordinator.client.async_turn_on(
             self._function_key, brightness=kwargs.get("brightness")
         )
-        await asyncio.sleep(1.5)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_delayed_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the light off."""
         await self.coordinator.client.async_turn_off(self._function_key)
-        await asyncio.sleep(1.5)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_delayed_refresh()

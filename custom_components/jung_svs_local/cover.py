@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -116,20 +115,17 @@ class JungSvsCover(CoordinatorEntity[JungSvsCoordinator], CoverEntity):
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
         await self.coordinator.client.async_open_cover(self._function_key)
-        await asyncio.sleep(1.5)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_delayed_refresh()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover."""
         await self.coordinator.client.async_close_cover(self._function_key)
-        await asyncio.sleep(1.5)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_delayed_refresh()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
         """Stop the cover."""
         await self.coordinator.client.async_stop_cover(self._function_key)
-        await asyncio.sleep(1.0)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_delayed_refresh(delay=1.0)
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Set cover position."""
@@ -137,8 +133,7 @@ class JungSvsCover(CoordinatorEntity[JungSvsCoordinator], CoverEntity):
         await self.coordinator.client.async_set_cover_position(
             self._function_key, position
         )
-        await asyncio.sleep(1.5)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_delayed_refresh()
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
         """Set venetian blind tilt position."""
@@ -149,5 +144,4 @@ class JungSvsCover(CoordinatorEntity[JungSvsCoordinator], CoverEntity):
             tilt_position,
             venetian=fn.is_venetian_like if fn is not None else False,
         )
-        await asyncio.sleep(1.5)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_delayed_refresh()

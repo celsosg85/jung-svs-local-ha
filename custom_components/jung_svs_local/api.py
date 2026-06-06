@@ -11,13 +11,22 @@ from urllib.parse import quote
 
 from aiohttp import ClientError, ClientResponse, ClientSession
 
-from .exceptions import JungSvsApiError, JungSvsAuthError, JungSvsConnectionError, JungSvsError
+from .exceptions import (
+    JungSvsApiError,
+    JungSvsAuthError,
+    JungSvsConnectionError,
+    JungSvsError,
+)
 from .models import SvsFunction, merge_state_payload, normalize_functions
 
 _LOGGER = logging.getLogger(__name__)
 
 _NO_JSON = object()
 _JSON_NULL = object()
+_READ_RETRY_DELAYS = (0.5, 1.2, 2.5)
+_WRITE_RETRY_DELAYS = (0.5, 1.2)
+_WRITE_METHODS = {"DELETE", "PATCH", "POST", "PUT"}
+_TRANSIENT_HTTP_STATUSES = {423, 429, 500, 502, 503, 504}
 VENETIAN_TILT_MAX = 75
 VENETIAN_TILT_NORMALIZE_DELAY = 0.8
 
@@ -55,6 +64,7 @@ class JungSvsClient:
         self._refresh_token: str | None = None
         self._functions: dict[str, SvsFunction] = {}
         self._tilt_action_by_function: dict[str, str | None] = {}
+        self._command_lock = asyncio.Lock()
         self._venetian_calibration_match = venetian_calibration_match.strip().lower()
         self._venetian_closed_svs_position = venetian_closed_svs_position
         self._venetian_ready_svs_position = venetian_ready_svs_position
@@ -173,6 +183,17 @@ class JungSvsClient:
         raw Api*State JSON body, for example {"value": true,
         "typeId": "ApiBooleanState"}. Trigger commands use JSON null.
         """
+        async with self._command_lock:
+            await self._async_function_command_unlocked(
+                function_key,
+                command,
+                api_state=api_state,
+            )
+
+    async def _async_function_command_unlocked(
+        self, function_key: str, command: str, *, api_state: Any = _JSON_NULL
+    ) -> None:
+        """Execute a function command while the caller owns the command lock."""
         path = f"/functions/{quote(function_key, safe='')}/{quote(command, safe='')}"
         await self._request("PUT", path, json_data=api_state, authenticated=True)
 
@@ -201,6 +222,17 @@ class JungSvsClient:
         self, function_key: str, tilt_position: int, *, venetian: bool = False
     ) -> None:
         """Set a venetian blind blade angle using Home Assistant's 0-100 scale."""
+        async with self._command_lock:
+            await self._async_set_cover_tilt_position_unlocked(
+                function_key,
+                tilt_position,
+                venetian=venetian,
+            )
+
+    async def _async_set_cover_tilt_position_unlocked(
+        self, function_key: str, tilt_position: int, *, venetian: bool = False
+    ) -> None:
+        """Set a venetian blind blade angle while the command lock is held."""
         sv_tilt = max(0, min(100, round(tilt_position)))
         function = self._functions.get(function_key)
         if venetian or (function is not None and function.is_venetian_like):
@@ -215,7 +247,7 @@ class JungSvsClient:
                     and self._cover_svs_position(function_key)
                     >= self._venetian_ready_svs_position
                 ):
-                    await self.async_function_command(
+                    await self._async_function_command_unlocked(
                         function_key,
                         "position",
                         api_state={
@@ -225,20 +257,20 @@ class JungSvsClient:
                     )
                     await asyncio.sleep(self._venetian_ready_delay)
                 if sv_tilt == 25 and current_tilt > 1:
-                    await self.async_function_command(
+                    await self._async_function_command_unlocked(
                         function_key,
                         "bladeangle",
                         api_state={"value": 0, "typeId": "ApiDimmerState"},
                     )
                     await asyncio.sleep(self._venetian_normalize_delay)
                 elif sv_tilt == 75 and current_tilt < 99:
-                    await self.async_function_command(
+                    await self._async_function_command_unlocked(
                         function_key,
                         "bladeangle",
                         api_state={"value": 100, "typeId": "ApiDimmerState"},
                     )
                     await asyncio.sleep(self._venetian_normalize_delay)
-                await self.async_function_command(
+                await self._async_function_command_unlocked(
                     function_key,
                     "bladeangle",
                     api_state={"value": sv_tilt, "typeId": "ApiDimmerState"},
@@ -253,7 +285,7 @@ class JungSvsClient:
             ):
                 return
 
-        await self.async_function_command(
+        await self._async_function_command_unlocked(
             function_key,
             "bladeangle",
             api_state={"value": sv_tilt, "typeId": "ApiDimmerState"},
@@ -410,12 +442,17 @@ class JungSvsClient:
 
     async def _ensure_xsrf_token(self) -> None:
         try:
-            async with self._session.get(self._root_url, timeout=self._timeout) as response:
+            async with self._session.get(
+                self._root_url,
+                timeout=self._timeout,
+            ) as response:
                 response.raise_for_status()
         except (ClientError, TimeoutError, OSError) as err:
             raise JungSvsConnectionError(str(err)) from err
 
-        cookie = self._session.cookie_jar.filter_cookies(self._root_url).get("XSRF-TOKEN")
+        cookie = self._session.cookie_jar.filter_cookies(self._root_url).get(
+            "XSRF-TOKEN"
+        )
         self._xsrf_token = cookie.value if cookie is not None else None
 
     async def _request(
@@ -432,75 +469,121 @@ class JungSvsClient:
         if authenticated and self._auth_cookie is None and self._access_token is None:
             await self.async_login()
         url = f"{self._base_url}{path}"
-        try:
-            headers = self._headers(authenticated=authenticated)
-            request_kwargs: dict[str, Any] = {
-                "params": params,
-                "headers": headers,
-                "timeout": self._timeout,
-            }
-            if json_data is _JSON_NULL:
-                request_kwargs["data"] = "null"
-                headers["Content-Type"] = "application/json"
-            elif json_data is not _NO_JSON:
-                request_kwargs["json"] = json_data
+        retry_delays = _retry_delays(method, authenticated) if retry else ()
+        attempt = 0
+        auth_retried = False
 
-            async with self._session.request(
-                method,
-                url,
-                **request_kwargs,
-            ) as response:
-                if response.status == 401 and authenticated and retry:
-                    if await self.async_refresh_token() or await self._async_relogin():
-                        return await self._request(
-                            method,
-                            path,
-                            params=params,
-                            json_data=json_data,
-                            authenticated=authenticated,
-                            retry=False,
-                        )
-                    raise JungSvsAuthError("Authentication expired")
-                if response.status >= 400:
-                    error_text = await response.text()
-                    if authenticated and retry and self._looks_like_expired_session(
-                        response.status, error_text
-                    ):
-                        if await self._async_relogin():
-                            return await self._request(
+        while True:
+            try:
+                headers = self._headers(authenticated=authenticated)
+                request_kwargs: dict[str, Any] = {
+                    "params": params,
+                    "headers": headers,
+                    "timeout": self._timeout,
+                }
+                if json_data is _JSON_NULL:
+                    request_kwargs["data"] = "null"
+                    headers["Content-Type"] = "application/json"
+                elif json_data is not _NO_JSON:
+                    request_kwargs["json"] = json_data
+
+                async with self._session.request(
+                    method,
+                    url,
+                    **request_kwargs,
+                ) as response:
+                    if response.status == 401 and authenticated and not auth_retried:
+                        auth_retried = True
+                        refreshed = False
+                        if path != "/users/refresh":
+                            refreshed = await self.async_refresh_token()
+                        if refreshed or await self._async_relogin():
+                            continue
+                        raise JungSvsAuthError("Authentication expired")
+                    if response.status >= 400:
+                        error_text = await response.text()
+                        if (
+                            authenticated
+                            and not auth_retried
+                            and self._looks_like_expired_session(
+                                response.status,
+                                error_text,
+                            )
+                        ):
+                            auth_retried = True
+                            if await self._async_relogin():
+                                continue
+                        if _is_transient_response(response.status) and attempt < len(
+                            retry_delays
+                        ):
+                            await self._async_wait_before_retry(
                                 method,
                                 path,
-                                params=params,
-                                json_data=json_data,
-                                authenticated=authenticated,
-                                retry=False,
+                                response.status,
+                                retry_delays[attempt],
+                                error_text,
                             )
-                    if response.status in {401, 403, 404, 503}:
-                        raise JungSvsAuthError(
-                            f"SV Server rejected the request with HTTP {response.status}"
+                            attempt += 1
+                            continue
+                        if response.status in {401, 403, 404}:
+                            raise JungSvsAuthError(
+                                "SV Server rejected the request with HTTP "
+                                f"{response.status}"
+                            )
+                        raise JungSvsApiError(
+                            _format_response_error(response.status, error_text)
                         )
-                    raise JungSvsApiError(_format_response_error(response.status, error_text))
-                if response.status == 204:
-                    return None
-                self._store_response_cookies(response)
-                text = await response.text()
-        except (JungSvsAuthError, JungSvsApiError):
-            raise
-        except (ClientError, TimeoutError, OSError) as err:
-            raise JungSvsConnectionError(str(err)) from err
+                    if response.status == 204:
+                        return None
+                    self._store_response_cookies(response)
+                    text = await response.text()
+            except (JungSvsAuthError, JungSvsApiError):
+                raise
+            except (ClientError, TimeoutError, OSError) as err:
+                if attempt < len(retry_delays):
+                    await self._async_wait_before_retry(
+                        method,
+                        path,
+                        None,
+                        retry_delays[attempt],
+                        str(err),
+                    )
+                    attempt += 1
+                    continue
+                raise JungSvsConnectionError(str(err)) from err
 
-        if not text:
-            return None
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            return text
-        if isinstance(parsed, str):
+            if not text:
+                return None
             try:
-                return json.loads(parsed)
+                parsed = json.loads(text)
             except ValueError:
-                return parsed
-        return parsed
+                return text
+            if isinstance(parsed, str):
+                try:
+                    return json.loads(parsed)
+                except ValueError:
+                    return parsed
+            return parsed
+
+    async def _async_wait_before_retry(
+        self,
+        method: str,
+        path: str,
+        status: int | None,
+        delay: float,
+        detail: str,
+    ) -> None:
+        """Wait before retrying a transient SV Server failure."""
+        status_text = f"HTTP {status}" if status is not None else "connection error"
+        _LOGGER.debug(
+            "Transient SV Server failure on %s %s (%s): %s. Retrying in %.1fs",
+            method,
+            path,
+            status_text,
+            detail[:200],
+            delay,
+        )
+        await asyncio.sleep(delay)
 
     async def _ensure_xsrf_token_if_needed(self) -> None:
         if self._xsrf_token is None:
@@ -519,7 +602,10 @@ class JungSvsClient:
     def _store_tokens(self, payload: Any) -> None:
         if not isinstance(payload, dict):
             return
-        self._access_token = _first_token(payload, ("token", "accessToken", "access_token"))
+        self._access_token = _first_token(
+            payload,
+            ("token", "accessToken", "access_token"),
+        )
         self._refresh_token = _first_token(payload, ("refreshToken", "refresh_token"))
 
     def _store_response_cookies(self, response: ClientResponse) -> None:
@@ -560,6 +646,18 @@ async def _response_error(response: ClientResponse) -> str:
 
 def _format_response_error(status: int, text: str) -> str:
     return f"SV Server API error HTTP {status}: {text[:500]}"
+
+
+def _is_transient_response(status: int) -> bool:
+    return status in _TRANSIENT_HTTP_STATUSES
+
+
+def _retry_delays(method: str, authenticated: bool) -> tuple[float, ...]:
+    if not authenticated:
+        return ()
+    if method.upper() in _WRITE_METHODS:
+        return _WRITE_RETRY_DELAYS
+    return _READ_RETRY_DELAYS
 
 
 def _first_token(payload: dict[str, Any], keys: tuple[str, ...]) -> str | None:

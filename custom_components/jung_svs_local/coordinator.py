@@ -30,6 +30,7 @@ class JungSvsCoordinator(DataUpdateCoordinator[dict[str, SvsFunction]]):
         )
         self.client = client
         self._event_task: asyncio.Task | None = None
+        self._delayed_refresh_task: asyncio.Task | None = None
 
     async def _async_update_data(self) -> dict[str, SvsFunction]:
         """Fetch current data from the SV Server."""
@@ -51,6 +52,13 @@ class JungSvsCoordinator(DataUpdateCoordinator[dict[str, SvsFunction]]):
 
     async def async_stop_events(self) -> None:
         """Stop listening for SV Server events."""
+        if self._delayed_refresh_task is not None:
+            self._delayed_refresh_task.cancel()
+            try:
+                await self._delayed_refresh_task
+            except asyncio.CancelledError:
+                pass
+            self._delayed_refresh_task = None
         if self._event_task is None:
             return
         self._event_task.cancel()
@@ -75,3 +83,24 @@ class JungSvsCoordinator(DataUpdateCoordinator[dict[str, SvsFunction]]):
     def _handle_event_data(self, data: dict[str, SvsFunction]) -> None:
         self.async_set_updated_data(data)
 
+    def async_schedule_delayed_refresh(self, delay: float = 1.5) -> None:
+        """Schedule one delayed refresh, coalescing repeated device actions."""
+        if (
+            self._delayed_refresh_task is not None
+            and not self._delayed_refresh_task.done()
+        ):
+            return
+        self._delayed_refresh_task = self.hass.loop.create_task(
+            self._async_delayed_refresh(delay)
+        )
+
+    async def _async_delayed_refresh(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self.async_request_refresh()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Delayed SV Server refresh failed: %s", err)
+        finally:
+            self._delayed_refresh_task = None
